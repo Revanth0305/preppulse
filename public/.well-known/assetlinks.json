@@ -1,0 +1,10 @@
+[{
+  "relation": ["delegate_permission/common.handle_all_urls"],
+  "target": {
+    "namespace": "android_app",
+    "package_name": "io.github.revanth0305.twa",
+    "sha256_cert_fingerprints": [
+      "E0:3D:D3:5E:75:8D:BE:F0:19:39:31:A0:3D:49:D1:E1:FF:67:87:4B:91:59:43:E1:F5:E0:28:9E:1E:A5:10:D7"
+    ]
+  }
+}]
