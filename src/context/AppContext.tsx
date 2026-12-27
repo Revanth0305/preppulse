@@ -1053,7 +1053,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (!client) return { ok: false, error: 'Supabase is not configured.' };
     const { error } = await client.auth.signInWithOtp({
       email: email.trim(),
-      options: { emailRedirectTo: window.location.origin },
+      options: { emailRedirectTo: `${window.location.origin}${window.location.pathname}` },
     });
     if (error) return { ok: false, error: error.message };
     notify('Magic link sent — check your inbox!', 'info');

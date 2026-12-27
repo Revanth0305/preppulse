@@ -104,7 +104,7 @@ export function CloudSyncCard() {
           <ol className="list-decimal list-inside space-y-1 text-[11px] text-slate-600">
             <li>Create a free project at supabase.com ($0 tier).</li>
             <li>Run <code className="rounded bg-white px-1 py-0.5 border border-slate-200 text-slate-800">supabase/schema.sql</code> in the SQL Editor (creates your RLS-locked table).</li>
-            <li>Paste your <strong>Project URL</strong> &amp; <strong>anon public key</strong> below — or add them as <code className="rounded bg-white px-1 py-0.5 border border-slate-200 text-slate-800">VITE_SUPABASE_URL</code> / <code className="rounded bg-white px-1 py-0.5 border border-slate-200 text-slate-800">VITE_SUPABASE_ANON_KEY</code> in Netlify.</li>
+            <li>Paste your <strong>Project URL</strong> &amp; <strong>anon public key</strong> below — or add them as <code className="rounded bg-white px-1 py-0.5 border border-slate-200 text-slate-800">VITE_SUPABASE_URL</code> / <code className="rounded bg-white px-1 py-0.5 border border-slate-200 text-slate-800">VITE_SUPABASE_ANON_KEY</code> in GitHub Actions Secrets.</li>
           </ol>
 
           <div className="grid gap-2.5 sm:grid-cols-2">
@@ -215,7 +215,7 @@ export function CloudSyncCard() {
             {authError && <p className="text-xs text-rose-700">{authError}</p>}
             <div className="flex items-center justify-between gap-2">
               <span className="text-[11px] text-slate-500">
-                Source: {supabaseConfig.source === 'env' ? 'Netlify env vars' : 'Browser config'}
+                Source: {supabaseConfig.source === 'env' ? 'Build env vars' : 'Browser config'}
               </span>
               <Button type="submit" variant="primary" size="sm" disabled={busy}>
                 <KeyRound className="h-3.5 w-3.5" />
