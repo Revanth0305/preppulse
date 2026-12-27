@@ -18,6 +18,7 @@ import {
 import { downloadTextFile, generateStudyCalendarICS } from '../utils/icsExport';
 import { checkIDBMirrorTimestamp } from '../utils/storage';
 import { Badge, Button, Card, Modal } from './ui';
+import { CloudSyncCard } from './CloudSyncCard';
 
 export function SettingsView() {
   const { state, updateSettings, replaceFullState, resetAllProgress, notify } = useApp();
@@ -91,9 +92,12 @@ export function SettingsView() {
       <div>
         <h1 className="text-2xl font-bold tracking-tight text-slate-900">Settings &amp; Backup</h1>
         <p className="text-sm text-slate-500">
-          Local-first storage ($0, zero login delay) with automatic IndexedDB mirror &amp; 1-click JSON/CSV backup.
+          Local-first storage with optional free Supabase cloud sync, IndexedDB mirror &amp; 1-click JSON/CSV backup.
         </p>
       </div>
+
+      {/* Cloud Sync (Supabase Free Tier) */}
+      <CloudSyncCard />
 
       {/* Plan Configuration */}
       <Card>

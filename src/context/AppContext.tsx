@@ -1,4 +1,5 @@
-import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import type { User } from '@supabase/supabase-js';
 import type {
   AppSettings,
   AppState,
@@ -30,6 +31,20 @@ import {
 import { addDaysISO, createId, getTodayISO } from '../utils/dates';
 import { applyRevisionReview, scheduleNextRevisionDate } from '../utils/spacedRepetition';
 import { loadStateFromStorage, saveStateToStorage } from '../utils/storage';
+import {
+  clearLocalSupabaseConfig,
+  getSupabaseClient,
+  getSupabaseConfig,
+  saveLocalSupabaseConfig,
+  type SupabaseConnectionConfig,
+} from '../utils/supabaseClient';
+import {
+  fetchCloudState,
+  hasAnyUserProgress,
+  pushCloudState,
+  resolveSyncDirection,
+  type SyncStatus,
+} from '../utils/cloudSync';
 
 export interface LogCodingInput {
   existingEntryId?: string;
@@ -140,6 +155,22 @@ interface AppContextValue {
   updateSettings: (patch: Partial<AppSettings>) => void;
   replaceFullState: (newState: AppState) => void;
   resetAllProgress: () => void;
+
+  // Cloud Sync (Supabase Free Tier)
+  supabaseConfig: SupabaseConnectionConfig | null;
+  cloudUser: User | null;
+  syncStatus: SyncStatus;
+  syncError: string | null;
+  lastSyncedAt: string | null;
+  connectSupabaseRuntime: (url: string, anonKey: string) => boolean;
+  disconnectSupabaseRuntime: () => void;
+  signInWithPassword: (email: string, password: string) => Promise<{ ok: boolean; error?: string }>;
+  signUpWithPassword: (email: string, password: string) => Promise<{ ok: boolean; error?: string }>;
+  signInWithMagicLink: (email: string) => Promise<{ ok: boolean; error?: string }>;
+  signOutCloud: () => Promise<void>;
+  syncNow: () => Promise<void>;
+  pullFromCloud: () => Promise<void>;
+  pushToCloud: () => Promise<void>;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -162,7 +193,7 @@ function findWeekNumberForDate(state: AppState, dateISO: string): number {
 }
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
-  const [state, setState] = useState<AppState>(() => loadStateFromStorage());
+  const [state, setStateRaw] = useState<AppState>(() => loadStateFromStorage());
   const todayISO = useMemo(() => getTodayISO(), []);
   const [activeTab, setActiveTab] = useState<NavTab>('today');
   const [selectedDayDate, setSelectedDayDate] = useState<string>(() =>
@@ -170,19 +201,186 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
   const [toast, setToast] = useState<{ message: string; tone: 'info' | 'success' | 'warn' } | null>(null);
 
+  // Supabase cloud sync state
+  const [supabaseConfig, setSupabaseConfig] = useState<SupabaseConnectionConfig | null>(() =>
+    getSupabaseConfig()
+  );
+  const [cloudUser, setCloudUser] = useState<User | null>(null);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>(() =>
+    getSupabaseConfig() ? 'signed_out' : 'unconfigured'
+  );
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const suppressCloudPushRef = useRef(false);
+  const hasBootSyncedRef = useRef(false);
+  const stateRef = useRef(state);
+  stateRef.current = state;
+
+  // Stamp lastUpdatedAt on every local user edit for accurate cross-device conflict checks
+  const setState: React.Dispatch<React.SetStateAction<AppState>> = useCallback((updater) => {
+    setStateRaw((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      if (next === prev) return prev;
+      return {
+        ...next,
+        lastUpdatedAt: new Date().toISOString(),
+      };
+    });
+  }, []);
+
   useEffect(() => {
     saveStateToStorage(state);
   }, [state]);
+
+  const notify = useCallback((message: string, tone: 'info' | 'success' | 'warn' = 'success') => {
+    setToast({ message, tone });
+  }, []);
+
+  // Reconcile local vs cloud once signed in
+  const reconcileWithCloud = useCallback(async (userId: string) => {
+    const client = getSupabaseClient();
+    if (!client) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setSyncStatus('offline');
+      return;
+    }
+
+    setSyncStatus('syncing');
+    setSyncError(null);
+    const { row, error } = await fetchCloudState(client, userId);
+    if (error) {
+      setSyncStatus('error');
+      setSyncError(error);
+      return;
+    }
+
+    const local = stateRef.current;
+    const direction = resolveSyncDirection(
+      local.lastUpdatedAt,
+      row?.updated_at ?? null,
+      hasAnyUserProgress(local)
+    );
+
+    if (direction === 'pull' && row) {
+      suppressCloudPushRef.current = true;
+      setStateRaw(row.state);
+      setSelectedDayDate(resolveInitialSelectedDate(row.state, todayISO));
+      setLastSyncedAt(row.updated_at);
+      setSyncStatus('synced');
+      notify('Synced latest study data from cloud.', 'info');
+    } else if (direction === 'push') {
+      const pushed = await pushCloudState(client, userId, local);
+      if (!pushed.ok) {
+        setSyncStatus('error');
+        setSyncError(pushed.error || 'Failed to upload state.');
+        return;
+      }
+      setLastSyncedAt(pushed.updatedAt || new Date().toISOString());
+      setSyncStatus('synced');
+    } else {
+      setLastSyncedAt(row?.updated_at || new Date().toISOString());
+      setSyncStatus('synced');
+    }
+  }, [notify, todayISO]);
+
+  // Listen to Supabase auth state changes
+  useEffect(() => {
+    const client = getSupabaseClient();
+    if (!client || !supabaseConfig) {
+      setCloudUser(null);
+      setSyncStatus('unconfigured');
+      return;
+    }
+
+    let mounted = true;
+    void client.auth.getSession().then(({ data }) => {
+      if (!mounted) return;
+      const user = data.session?.user ?? null;
+      setCloudUser(user);
+      if (!user) {
+        setSyncStatus('signed_out');
+        hasBootSyncedRef.current = false;
+      } else {
+        setSyncStatus('idle');
+        if (!hasBootSyncedRef.current) {
+          hasBootSyncedRef.current = true;
+          void reconcileWithCloud(user.id);
+        }
+      }
+    });
+
+    const { data: sub } = client.auth.onAuthStateChange((_event, session) => {
+      if (!mounted) return;
+      const user = session?.user ?? null;
+      setCloudUser(user);
+      if (!user) {
+        setSyncStatus('signed_out');
+        setLastSyncedAt(null);
+        hasBootSyncedRef.current = false;
+      } else if (!hasBootSyncedRef.current) {
+        hasBootSyncedRef.current = true;
+        void reconcileWithCloud(user.id);
+      }
+    });
+
+    return () => {
+      mounted = false;
+      sub.subscription.unsubscribe();
+    };
+  }, [supabaseConfig, reconcileWithCloud]);
+
+  // Auto-push local edits (debounced 1.2s) when signed in & online
+  useEffect(() => {
+    if (!cloudUser) return;
+    if (suppressCloudPushRef.current) {
+      suppressCloudPushRef.current = false;
+      return;
+    }
+    if (!hasBootSyncedRef.current) return;
+
+    const timer = window.setTimeout(async () => {
+      const client = getSupabaseClient();
+      if (!client) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setSyncStatus('offline');
+        return;
+      }
+      setSyncStatus('syncing');
+      const res = await pushCloudState(client, cloudUser.id, stateRef.current);
+      if (!res.ok) {
+        setSyncStatus('error');
+        setSyncError(res.error || 'Sync failed.');
+      } else {
+        setSyncError(null);
+        setLastSyncedAt(res.updatedAt || new Date().toISOString());
+        setSyncStatus('synced');
+      }
+    }, 1200);
+
+    return () => window.clearTimeout(timer);
+  }, [state, cloudUser]);
+
+  // Sync automatically when coming back online
+  useEffect(() => {
+    const onOnline = () => {
+      if (cloudUser) void reconcileWithCloud(cloudUser.id);
+    };
+    const onOffline = () => {
+      if (cloudUser) setSyncStatus('offline');
+    };
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, [cloudUser, reconcileWithCloud]);
 
   useEffect(() => {
     if (!toast) return;
     const t = window.setTimeout(() => setToast(null), 3200);
     return () => window.clearTimeout(t);
   }, [toast]);
-
-  const notify = (message: string, tone: 'info' | 'success' | 'warn' = 'success') => {
-    setToast({ message, tone });
-  };
 
   const updateBlockStatus = (dayId: string, blockId: string, status: BlockStatus) => {
     setState((prev) => ({
@@ -803,6 +1001,124 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     notify('All progress reset cleanly to 0.', 'info');
   };
 
+  const connectSupabaseRuntime = (url: string, anonKey: string): boolean => {
+    const cleanUrl = url.trim();
+    const cleanKey = anonKey.trim();
+    if (!cleanUrl.startsWith('https://') || cleanKey.length < 20) {
+      notify('Enter a valid https:// Supabase URL and anon key.', 'warn');
+      return false;
+    }
+    saveLocalSupabaseConfig(cleanUrl, cleanKey);
+    hasBootSyncedRef.current = false;
+    setSupabaseConfig(getSupabaseConfig());
+    setSyncError(null);
+    notify('Supabase project connected — sign in to sync.');
+    return true;
+  };
+
+  const disconnectSupabaseRuntime = () => {
+    clearLocalSupabaseConfig();
+    hasBootSyncedRef.current = false;
+    setCloudUser(null);
+    setLastSyncedAt(null);
+    setSyncError(null);
+    setSupabaseConfig(getSupabaseConfig());
+    notify('Disconnected local Supabase config (local data intact).', 'info');
+  };
+
+  const signInWithPassword = async (email: string, password: string) => {
+    const client = getSupabaseClient();
+    if (!client) return { ok: false, error: 'Supabase is not configured.' };
+    const { error } = await client.auth.signInWithPassword({ email: email.trim(), password });
+    if (error) return { ok: false, error: error.message };
+    notify('Signed in — syncing your study data!');
+    return { ok: true };
+  };
+
+  const signUpWithPassword = async (email: string, password: string) => {
+    const client = getSupabaseClient();
+    if (!client) return { ok: false, error: 'Supabase is not configured.' };
+    const { data, error } = await client.auth.signUp({ email: email.trim(), password });
+    if (error) return { ok: false, error: error.message };
+    if (data.session) {
+      notify('Account created & signed in!');
+    } else {
+      notify('Check your email to confirm your account, then sign in.', 'info');
+    }
+    return { ok: true };
+  };
+
+  const signInWithMagicLink = async (email: string) => {
+    const client = getSupabaseClient();
+    if (!client) return { ok: false, error: 'Supabase is not configured.' };
+    const { error } = await client.auth.signInWithOtp({
+      email: email.trim(),
+      options: { emailRedirectTo: window.location.origin },
+    });
+    if (error) return { ok: false, error: error.message };
+    notify('Magic link sent — check your inbox!', 'info');
+    return { ok: true };
+  };
+
+  const signOutCloud = async () => {
+    const client = getSupabaseClient();
+    if (client) await client.auth.signOut();
+    setCloudUser(null);
+    setLastSyncedAt(null);
+    setSyncError(null);
+    hasBootSyncedRef.current = false;
+    setSyncStatus(supabaseConfig ? 'signed_out' : 'unconfigured');
+    notify('Signed out (your local copy stays safe).', 'info');
+  };
+
+  const syncNow = async () => {
+    if (!cloudUser) return;
+    await reconcileWithCloud(cloudUser.id);
+    notify('Sync check complete.');
+  };
+
+  const pullFromCloud = async () => {
+    const client = getSupabaseClient();
+    if (!client || !cloudUser) return;
+    setSyncStatus('syncing');
+    const { row, error } = await fetchCloudState(client, cloudUser.id);
+    if (error) {
+      setSyncStatus('error');
+      setSyncError(error);
+      notify(error, 'warn');
+      return;
+    }
+    if (!row) {
+      setSyncStatus('synced');
+      notify('No cloud backup exists yet — push local first.', 'info');
+      return;
+    }
+    suppressCloudPushRef.current = true;
+    setStateRaw(row.state);
+    setSelectedDayDate(resolveInitialSelectedDate(row.state, todayISO));
+    setLastSyncedAt(row.updated_at);
+    setSyncError(null);
+    setSyncStatus('synced');
+    notify('Pulled latest snapshot from Supabase.');
+  };
+
+  const pushToCloud = async () => {
+    const client = getSupabaseClient();
+    if (!client || !cloudUser) return;
+    setSyncStatus('syncing');
+    const res = await pushCloudState(client, cloudUser.id, stateRef.current);
+    if (!res.ok) {
+      setSyncStatus('error');
+      setSyncError(res.error || 'Push failed.');
+      notify(res.error || 'Push failed.', 'warn');
+      return;
+    }
+    setLastSyncedAt(res.updatedAt || new Date().toISOString());
+    setSyncError(null);
+    setSyncStatus('synced');
+    notify('Uploaded local data to Supabase.');
+  };
+
   return (
     <AppContext.Provider
       value={{
@@ -844,6 +1160,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         updateSettings,
         replaceFullState,
         resetAllProgress,
+        supabaseConfig,
+        cloudUser,
+        syncStatus,
+        syncError,
+        lastSyncedAt,
+        connectSupabaseRuntime,
+        disconnectSupabaseRuntime,
+        signInWithPassword,
+        signUpWithPassword,
+        signInWithMagicLink,
+        signOutCloud,
+        syncNow,
+        pullFromCloud,
+        pushToCloud,
       }}
     >
       {children}

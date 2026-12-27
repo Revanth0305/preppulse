@@ -36,8 +36,30 @@ const NAV_ITEMS: NavItem[] = [
 ];
 
 export function Layout({ children }: { children: React.ReactNode }) {
-  const { activeTab, setActiveTab, state, todayISO, toast } = useApp();
+  const { activeTab, setActiveTab, state, todayISO, toast, syncStatus, cloudUser } = useApp();
   const [moreOpen, setMoreOpen] = useState(false);
+
+  const syncDot =
+    syncStatus === 'synced'
+      ? 'bg-emerald-500'
+      : syncStatus === 'syncing'
+        ? 'bg-sky-500 animate-pulse'
+        : syncStatus === 'error'
+          ? 'bg-rose-500'
+          : syncStatus === 'offline' || syncStatus === 'signed_out'
+            ? 'bg-amber-500'
+            : 'bg-slate-300';
+  const syncLabel = cloudUser
+    ? syncStatus === 'synced'
+      ? 'Cloud Synced'
+      : syncStatus === 'syncing'
+        ? 'Syncing…'
+        : syncStatus === 'offline'
+          ? 'Offline'
+          : syncStatus === 'error'
+            ? 'Sync Error'
+            : 'Connected'
+    : 'Local-First';
 
   const buckets = groupRevisionsByBucket(state.revisionItems, todayISO);
   const dueCount = buckets.overdue.length + buckets.today.length;
@@ -99,7 +121,18 @@ export function Layout({ children }: { children: React.ReactNode }) {
         <div className="border-t border-slate-100 bg-slate-50/70 px-4 py-3.5 text-[11px] text-slate-500 space-y-1">
           <div className="flex items-center justify-between">
             <span>Track</span>
-            <span className="font-semibold text-slate-800">{state.settings.dsaLanguage} · Local-First</span>
+            <span className="font-semibold text-slate-800">{state.settings.dsaLanguage}</span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span>Sync</span>
+            <button
+              type="button"
+              onClick={() => handleNav('settings')}
+              className="inline-flex items-center gap-1.5 font-semibold text-slate-800 hover:text-sky-700 cursor-pointer"
+            >
+              <span className={`h-2 w-2 rounded-full ${syncDot}`} />
+              {syncLabel}
+            </button>
           </div>
           <div className="flex items-center justify-between">
             <span>Start Date</span>

@@ -10,6 +10,7 @@ import {
 import { generateStudyCalendarICS } from '../icsExport';
 import { computeAnalytics, generateSundayReview } from '../analytics';
 import { validateImportedState } from '../exportBackup';
+import { hasAnyUserProgress, resolveSyncDirection } from '../cloudSync';
 import type { RevisionItem } from '../../types';
 
 describe('Seed data integrity (zero fabricated progress)', () => {
@@ -270,5 +271,28 @@ describe('Streak, analytics, Sunday review & backup validation', () => {
 
     const bad = validateImportedState({ hello: 'world' });
     expect(bad.ok).toBe(false);
+  });
+});
+
+describe('Supabase cloud sync reconciliation helpers', () => {
+  it('detects empty vs modified state accurately', () => {
+    const fresh = createInitialState('2026-12-28', 'Java');
+    expect(hasAnyUserProgress(fresh)).toBe(false);
+
+    fresh.days[0].nightlyLog.whatClicked = 'Binary search invariant';
+    expect(hasAnyUserProgress(fresh)).toBe(true);
+  });
+
+  it('picks pull vs push vs in_sync safely', () => {
+    // No cloud copy yet -> push local
+    expect(resolveSyncDirection('2026-12-28T10:00:00Z', null, false)).toBe('push');
+    // Pristine empty local device + existing cloud copy -> always pull cloud
+    expect(resolveSyncDirection('2026-12-28T12:00:00Z', '2026-12-28T10:00:00Z', false)).toBe('pull');
+    // Newer cloud -> pull
+    expect(resolveSyncDirection('2026-12-28T10:00:00Z', '2026-12-28T10:05:00Z', true)).toBe('pull');
+    // Newer local -> push
+    expect(resolveSyncDirection('2026-12-28T10:05:00Z', '2026-12-28T10:00:00Z', true)).toBe('push');
+    // Within 1s tolerance -> in sync
+    expect(resolveSyncDirection('2026-12-28T10:00:00.500Z', '2026-12-28T10:00:00.900Z', true)).toBe('in_sync');
   });
 });
